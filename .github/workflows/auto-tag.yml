@@ -1,0 +1,102 @@
+# Auto-tag and release on version bump.
+#
+# A Neovim plugin has no manifest, so its version lives in a top-level
+# `VERSION` file holding just `X.Y.Z`. Whenever a commit lands on
+# `main` that changes it, this workflow pushes a matching `vX.Y.Z` tag
+# and publishes a GitHub Release with generated notes. Plugin managers
+# that resolve semver tags (lazy.nvim's `version`, rvpm's `rev`) then
+# see the release; everyone else keeps tracking `main`.
+#
+# A repo without a `VERSION` file never tags: releasing is opt-in, and
+# adding the file in a PR is the first release.
+#
+# This file is kata-managed via `pj-nvim`'s template.toml (rendered out
+# of `auto-tag.yml.tera`, the suffix stripped on the consumer side, the
+# same protection `ci.yml.tera` uses inside pj-nvim itself).
+#
+# Token: the tag and the release go out with `KATA_APPLY_TOKEN` (a PAT)
+# rather than `GITHUB_TOKEN`, whose pushes never trigger downstream
+# workflows. Nothing listens for the tag today; the PAT keeps that
+# chain open (a later luarocks upload on `release: published`, say), as
+# pj-rust's auto-tag does for its release.yml. Each consumer repo needs
+# the `KATA_APPLY_TOKEN` secret, which `kata-apply.yml` needs anyway.
+
+name: Auto-tag on version bump
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  auto-tag:
+    runs-on: ubuntu-latest
+    steps:
+      # The push may contain multiple commits; keep the pre-push history.
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.KATA_APPLY_TOKEN }}
+
+      # Only a file whose first line is exactly a SemVer `X.Y.Z` (no leading
+      # zeros, optionally `-pre`) counts; anything else reads as empty and
+      # never tags. The pre-push commit may lack the file, which reads as a
+      # bump from nothing; so does a force-pushed-away one that can no longer
+      # be fetched (the tag-exists check below keeps that idempotent).
+      - name: Detect version bump
+        id: ver
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          extract() {
+            head -n1 | tr -d '\r' \
+              | grep -E '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$' || true
+          }
+          NEW=$( (cat VERSION 2>/dev/null || true) | extract)
+          OLD=
+          if [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
+              || git fetch --no-tags origin "$BEFORE" 2>/dev/null || true
+            OLD=$( (git show "$BEFORE:VERSION" 2>/dev/null || true) | extract)
+          fi
+          echo "new=$NEW" >> "$GITHUB_OUTPUT"
+          if [ -n "$NEW" ] && [ "$NEW" != "$OLD" ]; then
+            echo "bumped=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Detected version bump: ${OLD:-<none>} -> $NEW"
+          else
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No version change (${NEW:-no VERSION}); nothing to tag."
+          fi
+
+      - name: Tag and release
+        if: steps.ver.outputs.bumped == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.KATA_APPLY_TOKEN }}
+          TAG: v${{ steps.ver.outputs.new }}
+        run: |
+          set -euo pipefail
+          # Idempotent: a tag pushed by hand (or by a re-run) is left alone,
+          # and so is a release that already exists for it.
+          if gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/$TAG" --silent 2>/dev/null; then
+            echo "::notice::Tag $TAG already exists."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "$TAG"
+            git push origin "$TAG"
+            echo "::notice::Pushed tag $TAG"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::notice::Release $TAG already exists."
+          else
+            prerelease=()
+            case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${prerelease[@]}"
+            echo "::notice::Published release $TAG"
+          fi
